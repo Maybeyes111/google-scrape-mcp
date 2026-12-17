@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Google News</title>
+<item><title>Berita Satu - Contoh News</title><link>https://news.google.com/rss/articles/AAA</link>
+<pubDate>Wed, 16 Dec 2026 10:00:00 GMT</pubDate>
+<description>&lt;a href="x"&gt;Ringkasan berita satu&lt;/a&gt;</description>
+<source url="https://example.com">Contoh News</source></item>
+<item><title>Berita Dua</title><link>https://news.google.com/rss/articles/BBB</link>
+<pubDate>Wed, 16 Dec 2026 11:00:00 GMT</pubDate>
+<description>Ringkasan dua</description><source>Media Lain</source></item>
+</channel></rss>
