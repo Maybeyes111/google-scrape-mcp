@@ -1,0 +1,28 @@
+[package]
+name = "google-scrape-mcp"
+version = "0.9.0"
+edition = "2021"
+description = "Google Scrape MCP server (Rust port): pure scraping, no API key"
+license = "MIT"
+
+[[bin]]
+name = "google-scrape-mcp"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "io-std", "time", "sync", "fs"] }
+wreq = { version = "=0.16.5", default-features = false, features = ["tokio-rt", "webpki-roots", "cookies", "gzip", "brotli", "deflate", "zstd", "charset", "json", "socks"] }
+wreq-util = "=0.2.1"
+webpki-root-certs = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+scraper = "0.22"
+quick-xml = "0.36"
+regex = "1"
+url = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
