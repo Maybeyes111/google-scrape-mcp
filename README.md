@@ -9,6 +9,8 @@
 
 ![google-scrape-mcp](assets/banner.png)
 
+By **Faras Malik Hamdani Suarta** ([@Maybeyes111](https://github.com/Maybeyes111)).
+
 MCP server that gives AI agents real Google results with no API key: an HTTP
 fast path (0.3–2.9s searches when cookies are warm), a Camoufox browser fallback that actually
 runs the JS challenges, adaptive cooldowns derived from probing, and honest
@@ -31,6 +33,19 @@ AI Mode 9.2s (2,548 chars), USD/IDR quote 0.5s.
 - Exposes RSS/JSON endpoints (news, patents, trends, suggest, translate,
   finance) that are never blocked, for when reliability matters more than
   coverage.
+
+## Rust edition
+
+Prefer a single binary with no Python runtime? The [`rust/`](rust/README.md)
+edition is a full port (24 tools, including structured `google_dork` and
+`google_multi_search`) with Chrome TLS/header emulation, session warm-up,
+burned-session rotation, cookie-bootstrap import, your-own-proxy support and
+session diagnostics. It is HTTP-only, so JS-streamed surfaces (scholar,
+AI Mode) report honest `limited`/`blocked` where the Python browser engine
+would render them.
+
+Wiring either edition into Claude Code, OpenCode, Cursor or any stdio MCP
+harness: see [`docs/INTEGRATION.md`](docs/INTEGRATION.md).
 
 ## 2. Install
 
@@ -64,7 +79,9 @@ Platform support, honestly:
 
 Run `google-scrape-mcp` directly for stdio transport. Agents can call the
 `google_help` tool for a runtime usage guide, or read
-[`AGENT_GUIDE.md`](AGENT_GUIDE.md).
+[`AGENT_GUIDE.md`](AGENT_GUIDE.md). Per-harness configs (Claude Code,
+OpenCode, Cursor, generic stdio) are in
+[`docs/INTEGRATION.md`](docs/INTEGRATION.md).
 
 ## 4. Tools (22)
 

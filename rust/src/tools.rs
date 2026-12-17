@@ -975,7 +975,9 @@ TOOL MAP (22 paritas Python v0.9.0 + 2 baru)
 
 ENGINES
   auto|http = HTTP langsung (wreq/BoringSSL, header Chrome 159)
-  browser|proxy = TIDAK diport dari Python (Camoufox/proxy pool) -> limited
+  browser = TIDAK diport (Camoufox) -> limited; proxy = env GOOGLE_SCRAPE_PROXY
+  Sesi: homepage warmup + rotasi jar setelah blokir beruntun + cookie impor
+  (GOOGLE_SCRAPE_COOKIES/COOKIE_FILE). Detail: google_status diagnostics.
 
 RESPONSE CONTRACT
   status: ok | blocked | rate_limited | limited | empty | error
@@ -1006,7 +1008,8 @@ async fn status(state: &State, args: &Value) -> Value {
             "block_cooldown_secs": state.client.cfg.block_cooldown.as_secs_f64(),
             "multi_concurrency_max": state.client.cfg.multi_concurrency,
         },
-        "gaps": ["browser Camoufox fallback", "proxy pool", "cookie bootstrap dari browser"],
+        "diagnostics": state.client.diagnostics(),
+        "gaps": ["browser Camoufox fallback (JS render)", "proxy pool rotasi bawaan"],
     });
     if !arg_bool(args, "probe", true) {
         return out;
