@@ -1,234 +1,198 @@
-# google-scrape-mcp — Port Rust
+# google-scrape-mcp — Rust edition
 
-MCP server stdio untuk scraping Google **tanpa API key**: port Rust dari
-google-scrape-mcp Python v0.9.0. JSON-RPC manual di atas `serde_json`,
-HTTP `wreq` (BoringSSL, emulasi TLS/HTTP2 Chrome, cookies,
-gzip/brotli/deflate/zstd), parsing HTML `scraper`,
-RSS `quick-xml`.
+An MCP (Model Context Protocol) server that gives AI agents real Google
+results **without an API key**. This is the Rust port of
+[google-scrape-mcp](../README.md) by **Faras Malik Hamdani Suarta
+([@Maybeyes111](https://github.com/Maybeyes111))**: a single static-ish
+binary, stdio JSON-RPC, no Python runtime, no browser download.
 
-Prinsip yang dipertahankan dari versi Python: **status jujur, tidak
-mengarang hasil**. Setiap tool mengembalikan
-`status: ok | blocked | rate_limited | limited | empty | error`.
-Halaman sorry/captcha/consent dilaporkan sebagai `blocked`/`rate_limited`
-— bukan hasil kosong — dan captcha **tidak pernah dibypass**.
+- HTTP via [`wreq`](https://crates.io/crates/wreq) (BoringSSL) with
+  Chrome TLS/HTTP2 emulation and a consistent Chrome 159 header profile
+- HTML parsing with `scraper`, RSS with `quick-xml`
+- 24 tools: 22 at parity with the Python edition + `google_dork` and
+  `google_multi_search`
 
-## Tool (24)
+**Honest status, always.** Every tool returns
+`status: ok | blocked | rate_limited | limited | empty | error`. When
+Google serves a captcha / sorry / consent page, you get `blocked` —
+never fabricated or silently-empty results. Captchas are **never**
+bypassed or solved.
 
-22 tool paritas Python:
+## Quick start
 
-| Tool | Jalur | Catatan |
-|---|---|---|
-| `google_search` | dispatcher 9 tab | web/images/videos/news/books/shopping/scholar/patents/ai + pagination |
-| `google_web_search` | SERP HTTP | parser adaptif multi-strategi |
-| `google_image_search` | SERP `tbm=isch` | rg_meta → AF_initData → thumbnail |
-| `google_video_search` | SERP `tbm=vid` | |
-| `google_books_search` | SERP `tbm=bks` | |
-| `google_shopping_search` | SERP `tbm=shop` | kartu produk best-effort; URL produk dirender JS |
-| `google_news_search` | RSS | paling stabil |
-| `google_news_homepage` | RSS | headline teratas |
-| `google_scholar_search` | HTTP | sering 429 → status jujur |
-| `google_scholar_cited_by` | HTTP | sering blocked |
-| `google_patents_search` | XHR JSON | stabil |
-| `google_finance_quote` | HTTP + AF_initData | fallback widget FX / web search terlabel |
-| `google_fx_rate` | widget SERP | fallback finance quote |
-| `google_kurs_bi` | HTTP tabel BI | JS-heavy → bisa `limited` |
-| `google_translate` | gtx JSON | stabil |
-| `google_suggest` | JSON | stabil |
-| `google_trends_daily` | RSS | stabil |
-| `google_trends_interest` | explore API | sering menolak non-browser → `limited` |
-| `google_ai_mode` | HTTP `udm=50` | jawaban di-stream JS → sering `limited` |
-| `google_crawl` | HTTP | title/meta/teks/links URL apa pun |
-| `google_help` | lokal | panduan agent |
-| `google_status` | probe + lokal | `probe=false` = tanpa request |
-
-2 tool baru khas port Rust (agresif di fitur, bukan flood):
-
-### `google_dork` — dorking terstruktur
-
-Parameter terstruktur disusun jadi query operator, lalu dijalankan sebagai
-web search biasa (throttle + deteksi blokir yang sama). Respons menyertakan
-`dork_query` hasil susunan dan `operators` yang dipakai.
-
-```jsonc
-{
-  "query": "laporan tahunan",
-  "site": "bi.go.id",            // skema/path/wildcard dibuang otomatis
-  "filetype": "pdf",             // titik opsional
-  "intitle": "kurs transaksi",   // frasa ber-spasi dikutip otomatis
-  "inurl": "transaksi-bi",
-  "intext": "USD",
-  "inanchor": "unduh",
-  "exact_phrase": "kurs jual",   // -> "kurs jual"
-  "exclude": ["iklan", "situs judi online"],  // -> -iklan -"situs judi online"
-  "date_after": "2026-01-01",    // -> after:2026-01-01 (validasi YYYY-MM-DD)
-  "date_before": "2026-12-31",   // -> before:2026-12-31
-  "extra_operators": "",         // operator mentah, diteruskan apa adanya
-  "num": 10, "start": 0, "hl": "en", "gl": "us"
-}
-```
-
-### `google_multi_search` — banyak query, konkurensi terbatas
-
-```jsonc
-{
-  "queries": ["rust mcp", {"query": "berita ai", "tab": "news"}], // maks 20
-  "tab": "web", "num": 10, "hl": "en", "gl": "us",
-  "concurrency": 4,     // semaphore, dibatasi maks 4 (env bisa menurunkan)
-  "max_retries": 1      // retry ekstra KHUSUS rate_limited
-}
-```
-
-Hasil per query membawa statusnya masing-masing + `summary` hitungan status.
-Retry hanya untuk `rate_limited` dengan backoff eksponensial
-(`GOOGLE_SCRAPE_BACKOFF_BASE` × 2^n, maks 30 dtk); captcha/consent tidak
-pernah di-retry. Throttle global tetap berlaku untuk semua query —
-konkurensi membatasi task bersamaan, bukan menaikkan laju request.
-
-## Paritas vs gap
-
-Sama dengan Python: daftar tool, parameter, bentuk hasil, kontrak status,
-endpoint RSS/JSON (news, patents, trends RSS, suggest, translate gtx),
-normalisasi ticker FX (`USDIDR`/`USD/IDR` → `USD-IDR`, `BBCA`+`IDX`),
-fallback finance↔FX, deteksi blokir struktural, cache TTL, throttle.
-
-**Gap (sengaja, dilaporkan jujur sebagai `limited`):**
-
-- **Fallback browser Camoufox tidak diport.** Tool yang di Python diselamatkan
-  render JS (scholar, AI mode, trends interest, kurs BI, SERP yang kena
-  challenge) di Rust hanya mencoba HTTP; bila markup hasil tidak ada,
-  statusnya `limited`/`blocked`, bukan hasil karangan.
-- **Pool proxy rotasi tidak diport** (`engine=proxy` → `limited`).
-- **Cookie bootstrap dari browser tidak diport** — hanya cookie consent
-  standar. Konsekuensinya SERP web lebih sering kena challenge dari IP yang
-  sudah ditandai, dibanding jalur fast-path Python.
-- Impersonasi TLS sekarang via wreq/BoringSSL (pengganti curl_cffi):
-  ClientHello kelas Chrome (GREASE, permute extensions, X25519MLKEM768,
-  ALPS, ECH-GREASE), JA4 `t13d1516h2_8daaf6152771_...`. Profil TLS
-  wreq-util mentok Chrome149 (config beku sejak v132) sedangkan header
-  mengaku Chrome159 — selisih versi itu sinyal yang mungkin dibaca
-  Google; efek JA3 ke captcha belum terbukti dari jaringan datacenter.
-
-`engine=browser|proxy` diterima demi kompatibilitas parameter, tapi
-mengembalikan `limited` dengan penjelasan, bukan diam-diam jadi HTTP.
-
-## Strategi adaptif anti-WAF (deteksi & hormat, bukan bypass)
-
-1. **Deteksi struktural** (`src/block.rs`): form `id="captcha-form"`,
-   `action="/sorry…"`, kalimat "unusual traffic", redirect ke
-   `/sorry/`/`consent.google.*`, shell JS "enablejs" (dengan guard ukuran
-   agar halaman hasil besar tidak salah klasifikasi), HTTP 429/403.
-   Substring mentah seperti `/sorry/index` di bundle JS SERP normal
-   **tidak** dianggap blokir.
-2. **Profil header Chrome 159 konsisten** (stable Des 2026, satu identitas
-   per sesi, tanpa rotasi UA): UA Windows cocok `sec-ch-ua`
-   (`"Google Chrome";v="159", "Not/A)Brand";v="8", "Chromium";v="159"`),
-   `sec-ch-ua-mobile: ?0`, `sec-ch-ua-platform: "Windows"`, Accept dokumen
-   Chrome terkini (image/jxl/avif/webp/apng + signed-exchange),
-   `accept-encoding: gzip, deflate, br, zstd` (decoder semua aktif),
-   `upgrade-insecure-requests`, `sec-fetch-*` per konteks (navigasi vs
-   XHR), `priority`, urutan header ala Chrome. Cookie jar persisten,
-   cookie consent tidak dipaksa.
-3. **Throttle global**: jeda minimum antar-request
-   (`GOOGLE_SCRAPE_MIN_INTERVAL`, default 1 dtk) + jitter acak s.d. 35%.
-   Berlaku juga di dalam `google_multi_search`.
-4. **Backoff & cooldown**: 429/503 di-retry terbatas dengan backoff
-   eksponensial; blokir dicatat per-family endpoint (search/scholar/finance)
-   dengan cooldown eksponensial (`GOOGLE_SCRAPE_BLOCK_COOLDOWN`, default
-   60 dtk, maks 1 jam) — request berikutnya fail-fast `rate_limited`
-   dengan `cooldown_left_secs`, tanpa memukul Google lagi.
-5. **Cache TTL** (default 600 dtk, maks 256 entri) agar query berulang
-   tidak jadi request berulang. Hanya respons 200 non-blokir yang di-cache.
-6. **Parser multi-strategi** (`src/parsers.rs`): h3-di-anchor (klasik +
-   modern `LC20lb`), `div.g`, anchor ber-h3, rekonstruksi URL dari `<cite>`
-   untuk link `/goto` opaque, dedupe; images/shopping/finance punya rantai
-   fallback masing-masing. Markup berubah → strategi lain yang bekerja,
-   bukan langsung kosong.
-7. **Tidak ada bypass captcha**, tidak ada solver, tidak ada flood.
-   Agresifnya di fitur (dorking, multi-search), lajunya tetap sopan.
-
-## Build & run
+Prerequisites: Rust stable, plus `cmake`, `clang` and `perl` (BoringSSL
+is compiled from vendored source).
 
 ```bash
-# prasyarat: Rust stable + cmake + clang + perl (build BoringSSL)
+cd rust
 cargo build --release
-./target/release/google-scrape-mcp   # MCP stdio; bicara JSON-RPC per baris
-cargo test                            # unit test parser/dork/block/finance
+./target/release/google-scrape-mcp   # speaks MCP JSON-RPC over stdio
+cargo test                           # unit tests (parsers/dork/block/session)
 ```
 
-Contoh konfigurasi MCP client:
+Point any MCP harness at the binary. Generic stdio config:
 
 ```json
 {
   "mcpServers": {
     "google-scrape": {
-      "command": "/path/ke/rust/target/release/google-scrape-mcp",
+      "command": "/absolute/path/to/rust/target/release/google-scrape-mcp",
       "env": { "GOOGLE_SCRAPE_MIN_INTERVAL": "1.0" }
     }
   }
 }
 ```
 
-Uji manual:
+Claude Code, OpenCode, Cursor and other harnesses: see
+[`docs/INTEGRATION.md`](../docs/INTEGRATION.md).
 
-```bash
-printf '%s\n%s\n%s\n' \
-  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"manual","version":"0"}}}' \
-  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
-  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
-  | ./target/release/google-scrape-mcp
-```
+## Tools (24)
 
-## Env vars
-
-| Env | Default | Arti |
+| Tool | Path | Notes |
 |---|---|---|
-| `GOOGLE_SCRAPE_MIN_INTERVAL` | `1.0` | Jeda minimum antar-request (detik) + jitter s.d. 35% |
-| `GOOGLE_SCRAPE_TIMEOUT` | `25` | Timeout request (detik) |
-| `GOOGLE_SCRAPE_CACHE_TTL` | `600` | TTL cache (detik), `0` = mati |
-| `GOOGLE_SCRAPE_CACHE_MAX` | `256` | Maks entri cache |
-| `GOOGLE_SCRAPE_RETRIES` | `2` | Total percobaan untuk 429/503 (1–5) |
-| `GOOGLE_SCRAPE_BLOCK_COOLDOWN` | `60` | Cooldown dasar per-family saat blocked (detik, eksponensial, maks 3600) |
-| `GOOGLE_SCRAPE_MULTI_CONCURRENCY` | `4` | Konkurensi maks multi_search (dibatasi 4) |
-| `GOOGLE_SCRAPE_BACKOFF_BASE` | `2.0` | Basis backoff eksponensial (detik) |
+| `google_search` | dispatcher, 9 tabs | web/images/videos/news/books/shopping/scholar/patents/ai + pagination |
+| `google_web_search` | SERP HTTP | adaptive multi-strategy parser |
+| `google_image_search` | `tbm=isch` | direct image + page URLs, sizes |
+| `google_video_search` / `google_books_search` / `google_shopping_search` | `tbm=vid/bks/shop` | shopping product URLs are JS-rendered, best-effort |
+| `google_news_search` / `google_news_homepage` | News RSS | most reliable, rarely blocked |
+| `google_scholar_search` / `google_scholar_cited_by` | HTTP | often 429 → honest `blocked` |
+| `google_patents_search` | XHR JSON | stable |
+| `google_finance_quote` / `google_fx_rate` / `google_kurs_bi` | Finance / SERP widget / Bank Indonesia | ticker normalization (`USDIDR` → `USD-IDR`) |
+| `google_translate` / `google_suggest` | gtx JSON / autocomplete | stable |
+| `google_trends_daily` / `google_trends_interest` | RSS / explore API | interest often `limited` |
+| `google_ai_mode` | `udm=50` | answer is JS-streamed → often `limited` |
+| `google_crawl` | any URL | title, meta, text, outbound links |
+| `google_help` / `google_status` | local / probe | status includes session diagnostics |
+| `google_dork` | structured operators | `site: filetype: intitle: inurl: intext: inanchor: "exact" -exclude after: before:` |
+| `google_multi_search` | up to 20 queries | concurrency ≤ 4, per-query status, retry only on `rate_limited` |
 
-## Struktur
+## How it deals with Google's WAF (research-backed)
+
+The policies come from measured behaviour documented in
+[`RESEARCH.md`](../RESEARCH.md). In short: RSS/JSON surfaces are almost
+never blocked; raw HTTP `/search` from a flagged IP gets a JS
+challenge; fresh session cookies + coherent navigation metadata help;
+blocks decay when traffic stops; a burned session identity stays
+rejected until rotated.
+
+Implemented in the Rust edition:
+
+1. **Structural block detection** (`src/block.rs`): captcha form id,
+   `action="/sorry…"`, "unusual traffic", consent redirects, JS shell
+   with a size guard, HTTP 429/403. Raw substrings like `/sorry/index`
+   inside a healthy SERP's JS bundle are *not* treated as blocks.
+2. **One consistent Chrome identity**: UA, `sec-ch-ua` client hints,
+   platform, Accept, `sec-fetch-*` per context (navigation vs XHR),
+   `priority`, and Chrome header order. No random UA rotation — a
+   mismatched profile is a bot signal.
+3. **Session warm-up**: before the first search-family request (and
+   once per `GOOGLE_SCRAPE_WARM_TTL`, default 600s) the client loads
+   the Google homepage once so the cookie jar holds real session
+   cookies, then sends SERP requests with a same-origin `Referer`.
+4. **Cookie bootstrap import**: bring cookies from your own browser
+   session that already passes — `GOOGLE_SCRAPE_COOKIES="NID=…; AEC=…"`
+   or `GOOGLE_SCRAPE_COOKIE_FILE=cookies.json` (`{"NID":"…",…}`).
+   Values are never logged; `google_status` only reports that import
+   is active.
+5. **Burned-session rotation**: after `GOOGLE_SCRAPE_ROTATE_AFTER`
+   (default 2) consecutive captcha/sorry/JS-challenge blocks, the
+   cookie jar is replaced with a fresh session and warm-up repeats.
+   Cooldowns are *not* cleared — rotation is a clean identity after
+   the cooldown, not a rate-limit dodge.
+6. **Adaptive cooldown + backoff**: blocks are recorded per endpoint
+   family (search/scholar/finance) with exponential cooldown
+   (default 60s base, capped 1h); later calls fail fast with
+   `rate_limited` + `cooldown_left_secs` instead of hammering Google.
+   429/503 retries honour `Retry-After`. Captcha/consent is never
+   retried.
+7. **Your own proxy**: `GOOGLE_SCRAPE_PROXY` (or `HTTPS_PROXY` /
+   `ALL_PROXY`) routes everything through one explicit proxy
+   (`http://`, `https://`, `socks5://`, optional `user:pass@`).
+   There is no built-in rotating pool — free/datacenter pools measured
+   mostly dead or rejected; a residential proxy you control works best.
+   Diagnostics show only scheme + host, never credentials.
+8. **Throttle + cache**: global minimum interval (default 1s) plus up
+   to 35% jitter, also inside `google_multi_search`; TTL cache
+   (default 600s) so repeated queries are not repeated requests.
+9. **Diagnostics**: `google_status` reports session generation,
+   consecutive/total block counts by kind, last block, warm-up state,
+   proxy (redacted), cookie-import state, cache and cooldowns.
+   `probe=false` = local status only, zero requests.
+10. **Multi-strategy parsers**: several independent SERP extraction
+    strategies with dedupe, so a markup change degrades gracefully
+    instead of returning empty.
+
+### Known gaps (honest)
+
+- **No browser fallback.** The Python edition renders JS with
+  Camoufox; Rust is HTTP-only. Scholar, AI Mode, trends interest and
+  challenged SERPs can return `limited`/`blocked` where Python would
+  succeed after a 5–15s render.
+- TLS emulation profile is Chrome 149 (wreq-util) while headers claim
+  Chrome 159; that version skew is a possible signal.
+- From a datacenter IP, Google may still answer `/sorry` captcha.
+  That is reported, not bypassed. A home/residential IP or your own
+  residential proxy is the practical fix.
+
+## Configuration
+
+| Env | Default | Meaning |
+|---|---|---|
+| `GOOGLE_SCRAPE_MIN_INTERVAL` | `1.0` | min seconds between requests (+ ≤35% jitter) |
+| `GOOGLE_SCRAPE_TIMEOUT` | `25` | request timeout (s) |
+| `GOOGLE_SCRAPE_CACHE_TTL` / `GOOGLE_SCRAPE_CACHE_MAX` | `600` / `256` | response cache |
+| `GOOGLE_SCRAPE_RETRIES` | `2` | total attempts for 429/503 (1–5) |
+| `GOOGLE_SCRAPE_BLOCK_COOLDOWN` | `60` | per-family block cooldown base (s, exponential, ≤3600) |
+| `GOOGLE_SCRAPE_BACKOFF_BASE` | `2.0` | exponential backoff base (s) |
+| `GOOGLE_SCRAPE_MULTI_CONCURRENCY` | `4` | multi-search concurrency cap (≤4) |
+| `GOOGLE_SCRAPE_WARMUP` | `1` | homepage warm-up before search family (`0` disables) |
+| `GOOGLE_SCRAPE_WARM_TTL` | `600` | warm-up freshness window (s) |
+| `GOOGLE_SCRAPE_ROTATE_AFTER` | `2` | consecutive hard blocks before session rotation (`0` disables) |
+| `GOOGLE_SCRAPE_COOKIES` / `GOOGLE_SCRAPE_COOKIE_FILE` | — | bootstrap cookie import |
+| `GOOGLE_SCRAPE_PROXY` | — | single proxy URL (falls back to `HTTPS_PROXY`/`ALL_PROXY`) |
+| `GOOGLE_SCRAPE_HTTP1` | — | `1` forces HTTP/1.1 (proxies that hang h2) |
+| `GOOGLE_SCRAPE_EXTRA_CA` / `SSL_CERT_FILE` | — | extra CA bundle for TLS-intercepting networks |
+
+## Troubleshooting
+
+- **`blocked` / captcha on web search, but suggest/news work** —
+  normal on flagged/datacenter IPs. Wait out the cooldown
+  (`google_status` shows it), lower the rate, import bootstrap
+  cookies from your own browser, or set `GOOGLE_SCRAPE_PROXY` to a
+  residential proxy you control. RSS tools keep working meanwhile.
+- **`rate_limited` with `cooldown_left_secs`** — the client is
+  protecting the session on purpose. Wait; do not loop.
+- **`limited` on scholar / AI Mode / trends interest** — those need
+  JS rendering; use the Python edition for those, or the RSS
+  alternatives.
+- **Build fails in `btls-sys`** — install `cmake`, `clang`, `perl`
+  and a C/C++ compiler. Windows/macOS builds are untested.
+- **`UnknownIssuer` behind a corporate proxy** — set
+  `GOOGLE_SCRAPE_EXTRA_CA` to your network's CA bundle; verification
+  stays on.
+
+## Layout
 
 ```
 rust/
 ├── Cargo.toml
 ├── README.md
 ├── src/
-│   ├── main.rs     # MCP stdio JSON-RPC manual (initialize/ping/tools/*)
-│   ├── schema.rs   # definisi 24 tool (tools/list)
-│   ├── tools.rs    # implementasi tool + dispatcher + dork/multi
-│   ├── client.rs   # wreq/BoringSSL: throttle+jitter, cache, cooldown, header
-│   ├── parsers.rs  # parser adaptif SERP/RSS/JSON/finance/kurs/crawl
-│   ├── block.rs    # deteksi captcha/sorry/consent/JS-shell/429/403
-│   └── dork.rs     # penyusun query operator dorking
-└── tests/fixtures/ # fixture SERP HTML + RSS news/trends untuk unit test
+│   ├── main.rs     # MCP stdio JSON-RPC (initialize/ping/tools/*)
+│   ├── schema.rs   # 24 tool definitions
+│   ├── tools.rs    # tool implementations + dispatcher
+│   ├── client.rs   # session: warm-up, rotation, proxy, throttle, cache, cooldown
+│   ├── parsers.rs  # adaptive SERP/RSS/JSON/finance parsers
+│   ├── block.rs    # structural captcha/sorry/consent/JS-shell detection
+│   └── dork.rs     # structured dork query builder
+└── tests/fixtures/ # SERP HTML + RSS fixtures
 ```
 
-## TLS / jaringan intercept (terbukti live 2026-12-16)
+Binary size ≈ 9.9 MiB (BoringSSL included), dynamically links
+`libstdc++.so.6` on Linux. `wreq`/`wreq-util` versions are pinned.
 
-- Client menghormati `GOOGLE_SCRAPE_EXTRA_CA` lalu `SSL_CERT_FILE`: CA lokal
-  jaringan TLS-intercept sah (proxy korporat/VM) dimasukkan ke trust store
-  (root webpki + CA ekstra) tanpa mematikan verifikasi. Tanpa ini:
-  `UnknownIssuer`.
-- `GOOGLE_SCRAPE_HTTP1=1` memaksa HTTP/1.1 bila proxy menggantung h2.
-  Error transport h2 `REFUSED_STREAM` (stream ditolak sebelum diproses)
-  otomatis di-retry sekali lewat HTTP/1.1 dengan identitas yang sama;
-  respons captcha tetap dilaporkan, tidak dibypass.
-- Cookie consent tidak dipaksa (nilai lama membuat SERP menggantung).
-- Impersonasi: header/UA/client-hints Chrome 159 penuh + urutan header
-  navigasi Chrome (orig_headers wreq), TLS/HTTP2 emulasi Chrome149
-  wreq-util di atas BoringSSL. Dari IP datacenter, Google tetap bisa
-  menjawab `/sorry` captcha 429 — dilaporkan `blocked`, tidak dibypass.
+## Author & license
 
-## Biaya build wreq/BoringSSL
-
-- Build butuh **cmake + clang + perl** (+ compiler C/C++): BoringSSL
-  di-compile dari source vendored (~30 MB) via btls-sys/bindgen.
-  Windows/macOS belum diuji — ini risiko portabilitas terbesar.
-- Binary release ~9,9 MiB (vs ~7,6 MiB stack rustls, +29,5%) dan di
-  Linux menaut dinamis `libstdc++.so.6`.
-- Versi dipin persis: `wreq =0.16.5`, `wreq-util =0.2.1`.
+By **Faras Malik Hamdani Suarta** ([@Maybeyes111](https://github.com/Maybeyes111)).
+MIT, see [LICENSE](../LICENSE). Scraping Google Search violates
+Google's Terms of Service; you run this at your own risk.

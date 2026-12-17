@@ -30,6 +30,11 @@ pub struct Config {
     pub block_cooldown: Duration, // cooldown dasar per-family saat blocked
     pub multi_concurrency: usize, // maks 4
     pub backoff_base: Duration,
+    pub warmup: bool,             // homepage warm-up sebelum family search
+    pub warm_ttl: Duration,
+    pub proxy: Option<String>,    // GOOGLE_SCRAPE_PROXY / HTTPS_PROXY
+    pub cookie_header: Option<String>, // bootstrap cookies impor (env/file)
+    pub rotate_after: u32,        // blokir beruntun -> rotasi sesi (0=off)
 }
 
 impl Config {
@@ -43,8 +48,51 @@ impl Config {
             block_cooldown: Duration::from_secs_f64(env_f64("GOOGLE_SCRAPE_BLOCK_COOLDOWN", 60.0).max(0.0)),
             multi_concurrency: env_usize("GOOGLE_SCRAPE_MULTI_CONCURRENCY", 4).clamp(1, 4),
             backoff_base: Duration::from_secs_f64(env_f64("GOOGLE_SCRAPE_BACKOFF_BASE", 2.0).max(0.0)),
+            warmup: std::env::var("GOOGLE_SCRAPE_WARMUP").map(|v| v != "0").unwrap_or(true),
+            warm_ttl: Duration::from_secs_f64(env_f64("GOOGLE_SCRAPE_WARM_TTL", 600.0).max(0.0)),
+            proxy: ["GOOGLE_SCRAPE_PROXY", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+                .iter().find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty())),
+            cookie_header: load_cookie_header(),
+            rotate_after: env_usize("GOOGLE_SCRAPE_ROTATE_AFTER", 2) as u32,
         }
     }
+}
+
+/// Cookie bootstrap impor: GOOGLE_SCRAPE_COOKIES="NID=..; AEC=.." atau
+/// GOOGLE_SCRAPE_COOKIE_FILE berisi JSON {"NID":".."} / teks mentah.
+/// Ini jalur sah dari RESEARCH.md 3b: cookies dari sesi browser sendiri
+/// yang sudah lolos, bukan solver/bypass. Nilai tidak pernah dilog.
+pub fn parse_cookie_header(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() { return None; }
+    if raw.starts_with('{') {
+        let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+        let obj = v.as_object()?;
+        let parts: Vec<String> = obj.iter()
+            .filter_map(|(k, val)| val.as_str().map(|x| format!("{k}={x}")))
+            .collect();
+        if parts.is_empty() { None } else { Some(parts.join("; ")) }
+    } else if raw.contains('=') {
+        Some(raw.trim_end_matches(';').trim().to_string())
+    } else { None }
+}
+fn load_cookie_header() -> Option<String> {
+    if let Ok(v) = std::env::var("GOOGLE_SCRAPE_COOKIES") {
+        if let Some(c) = parse_cookie_header(&v) { return Some(c); }
+    }
+    let path = std::env::var("GOOGLE_SCRAPE_COOKIE_FILE").ok()?;
+    parse_cookie_header(&std::fs::read_to_string(path).ok()?)
+}
+/// Redaksi proxy untuk diagnostics: skema+host saja, tanpa kredensial.
+pub fn redact_proxy(raw: &str) -> String {
+    match url::Url::parse(raw) {
+        Ok(u) => format!("{}://{}{}", u.scheme(), u.host_str().unwrap_or("?"),
+            u.port().map(|p| format!(":{p}")).unwrap_or_default()),
+        Err(_) => "invalid-proxy-url".to_string(),
+    }
+}
+pub fn parse_retry_after(v: Option<&str>) -> Option<f64> {
+    v.and_then(|x| x.trim().parse::<f64>().ok()).filter(|x| *x >= 0.0)
 }
 
 /// Profil header Chrome stabil terkini (Des 2026: Chrome 159, rilis
@@ -150,6 +198,7 @@ pub struct Resp {
     /// Diisi bila respons tidak benar-benar diambil dari jaringan karena
     /// cooldown blokir masih aktif (fail-fast, bukan hasil kosong).
     pub cooldown_left_secs: Option<f64>,
+    pub retry_after_secs: Option<f64>,
 }
 
 #[derive(Clone)]
@@ -167,8 +216,15 @@ struct BlockState {
 
 pub struct Client {
     pub cfg: Config,
-    http: wreq::Client,
-    http1: wreq::Client, // fallback REFUSED_STREAM: transport sama, http1_only
+    // Pasangan client dalam Mutex agar sesi burned bisa dirotasi
+    // (jar cookie segar) tanpa restart proses; clone wreq murah.
+    http: StdMutex<(wreq::Client, wreq::Client)>,
+    generation: AtomicU64,
+    consecutive_blocks: AtomicU64,
+    block_counts: StdMutex<HashMap<&'static str, u64>>,
+    last_block: StdMutex<Option<String>>,
+    warmed_at: StdMutex<Option<Instant>>,
+    warmups: AtomicU64,
     gate: Mutex<Option<Instant>>, // waktu request terakhir dimulai
     cache: StdMutex<HashMap<String, Cached>>,
     cache_hits: AtomicU64,
@@ -192,8 +248,13 @@ impl Client {
         let http1 = Self::build_http(&cfg, true)?;
         Ok(Client {
             cfg,
-            http,
-            http1,
+            http: StdMutex::new((http, http1)),
+            generation: AtomicU64::new(1),
+            consecutive_blocks: AtomicU64::new(0),
+            block_counts: StdMutex::new(HashMap::new()),
+            last_block: StdMutex::new(None),
+            warmed_at: StdMutex::new(None),
+            warmups: AtomicU64::new(0),
             gate: Mutex::new(None),
             cache: StdMutex::new(HashMap::new()),
             cache_hits: AtomicU64::new(0),
@@ -265,6 +326,14 @@ impl Client {
         // besar (SERP) walau respons kecil (suggest) lewat.
         if http1_only {
             builder = builder.http1_only();
+        }
+        // Proxy milik pengguna sendiri (residential/korporat) via env.
+        // Pool rotasi bawaan tidak ada: satu proxy eksplisit, jujur.
+        if let Some(px) = &cfg.proxy {
+            match wreq::Proxy::all(px.as_str()) {
+                Ok(proxy) => builder = builder.proxy(proxy),
+                Err(e) => return Err(format!("GOOGLE_SCRAPE_PROXY tidak valid: {e}")),
+            }
         }
         builder
             .build()
@@ -338,6 +407,55 @@ impl Client {
         })
     }
 
+    fn clients(&self) -> (wreq::Client, wreq::Client) {
+        let g = self.http.lock().unwrap();
+        (g.0.clone(), g.1.clone())
+    }
+    /// Rotasi sesi burned (RESEARCH.md 3c): jar cookie segar, generasi
+    /// naik, warmup diulang. Cooldown family TIDAK dihapus — rotasi
+    /// bukan cara mengakali rate-limit, hanya identitas bersih sesudahnya.
+    fn rotate_session(&self) {
+        let force_http1 = std::env::var("GOOGLE_SCRAPE_HTTP1").map(|v| v == "1").unwrap_or(false);
+        if let (Ok(a), Ok(b)) = (Self::build_http(&self.cfg, force_http1), Self::build_http(&self.cfg, true)) {
+            *self.http.lock().unwrap() = (a, b);
+            self.generation.fetch_add(1, Ordering::Relaxed);
+            self.consecutive_blocks.store(0, Ordering::Relaxed);
+            *self.warmed_at.lock().unwrap() = None;
+            eprintln!("[google-scrape] sesi dirotasi (generasi {}) setelah blokir beruntun", self.generation.load(Ordering::Relaxed));
+        }
+    }
+    pub fn diagnostics(&self) -> serde_json::Value {
+        serde_json::json!({
+            "session_generation": self.generation.load(Ordering::Relaxed),
+            "consecutive_blocks": self.consecutive_blocks.load(Ordering::Relaxed),
+            "block_counts": *self.block_counts.lock().unwrap(),
+            "last_block": *self.last_block.lock().unwrap(),
+            "warmup_enabled": self.cfg.warmup,
+            "warmups_done": self.warmups.load(Ordering::Relaxed),
+            "warmed_secs_ago": self.warmed_at.lock().unwrap().map(|t| (t.elapsed().as_secs_f64()*10.0).round()/10.0),
+            "proxy": self.cfg.proxy.as_deref().map(redact_proxy),
+            "bootstrap_cookies_imported": self.cfg.cookie_header.is_some(),
+            "rotate_after": self.cfg.rotate_after,
+        })
+    }
+    /// Homepage warm-up (RESEARCH.md 3b): satu GET google.com agar jar
+    /// menerima cookie sesi asli (NID/AEC/...) sebelum SERP pertama,
+    /// dengan Referer same-origin sesudahnya. Sekali per warm_ttl.
+    async fn maybe_warmup(&self, family: &str) {
+        if !self.cfg.warmup || !matches!(family, "search" | "scholar" | "finance") { return; }
+        {
+            let w = self.warmed_at.lock().unwrap();
+            if let Some(t) = *w { if t.elapsed() < self.cfg.warm_ttl { return; } }
+        }
+        self.throttle().await;
+        let (http, _) = self.clients();
+        let opts = FetchOpts { bypass_cache: true, bypass_cooldown: true, ..Default::default() };
+        if self.fetch_once(&http, "https://www.google.com/", &opts).await.is_ok() {
+            *self.warmed_at.lock().unwrap() = Some(Instant::now());
+            self.warmups.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Tunggu giliran throttle global: min interval + jitter s.d. 35%.
     async fn throttle(&self) {
         let mut gate = self.gate.lock().await;
@@ -385,6 +503,7 @@ impl Client {
                     cached: false,
                     block: Some(BlockKind::Http429),
                     cooldown_left_secs: Some(left),
+                    retry_after_secs: None,
                 })
                 .map(|mut r| {
                     r.text = format!("cooldown: {reason}");
@@ -393,11 +512,20 @@ impl Client {
             }
         }
 
+        self.maybe_warmup(family).await;
+        // Navigasi SERP tanpa referer terlihat seperti ketik-URL dingin;
+        // sesudah warmup, referer homepage adalah konteks browser nyata.
+        let owned_opts;
+        let opts = if opts.referer.is_none() && !opts.ajax && matches!(family, "search" | "scholar" | "finance") {
+            owned_opts = FetchOpts { referer: Some("https://www.google.com/".into()), ..opts.clone() };
+            &owned_opts
+        } else { opts };
         let mut attempt = 0usize;
         loop {
             attempt += 1;
             self.throttle().await;
-            let resp = match self.fetch_once(&self.http, url, opts).await {
+            let (http, http1) = self.clients();
+            let resp = match self.fetch_once(&http, url, opts).await {
                 Ok(r) => r,
                 Err(e) if is_refused_stream(&e) => {
                     // REFUSED_STREAM: server/proxy menolak stream h2
@@ -407,7 +535,7 @@ impl Client {
                     // bypass captcha: respons captcha tetap dilaporkan.
                     eprintln!("[google-scrape] h2 REFUSED_STREAM untuk {url}, retry HTTP/1.1 sekali");
                     self.throttle().await;
-                    self.fetch_once(&self.http1, url, opts).await?
+                    self.fetch_once(&http1, url, opts).await?
                 }
                 Err(e) => return Err(e),
             };
@@ -420,18 +548,29 @@ impl Client {
             // sorry TIDAK pernah di-retry — itu bukan untuk dibypass.
             let retryable = matches!(resp.status, 429 | 503);
             if retryable && attempt < self.cfg.retries {
-                let wait = self
+                let mut wait = self
                     .cfg
                     .backoff_base
                     .mul_f64(2f64.powi((attempt - 1) as i32))
                     .min(Duration::from_secs(30));
+                if let Some(ra) = resp.retry_after_secs {
+                    wait = wait.max(Duration::from_secs_f64(ra.min(120.0)));
+                }
                 tokio::time::sleep(wait + jitter(Duration::from_millis(500), attempt as u64)).await;
                 continue;
             }
 
             if let Some(k) = kind {
                 self.note_blocked(family, k);
+                *self.block_counts.lock().unwrap().entry(k.as_str()).or_insert(0) += 1;
+                *self.last_block.lock().unwrap() = Some(format!("{} family={family}", k.as_str()));
+                let consec = self.consecutive_blocks.fetch_add(1, Ordering::Relaxed) + 1;
+                if self.cfg.rotate_after > 0 && consec >= self.cfg.rotate_after as u64
+                    && matches!(k, BlockKind::Captcha | BlockKind::Sorry | BlockKind::JsChallenge) {
+                    self.rotate_session();
+                }
             } else if resp.status == 200 {
+                self.consecutive_blocks.store(0, Ordering::Relaxed);
                 self.note_ok(family);
                 if !self.cfg.cache_ttl.is_zero() {
                     let mut cache = self.cache.lock().unwrap();
@@ -452,6 +591,9 @@ impl Client {
         let mut req = http.get(url);
         for (name, value) in chrome_headers(opts.ajax, opts.referer.as_deref()) {
             req = req.header(name, value);
+        }
+        if let Some(c) = &self.cfg.cookie_header {
+            req = req.header("cookie", c.clone());
         }
         // Cookie consent TIDAK dipaksa: terbukti live 2026-12-16 nilai
         // CONSENT=YES+cb; SOCS=CAI membuat Google menggantung respons
@@ -482,6 +624,8 @@ impl Client {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string();
+        let retry_after_secs = parse_retry_after(
+            resp.headers().get(wreq::header::RETRY_AFTER).and_then(|v| v.to_str().ok()));
         let text = resp.text().await.map_err(|e| format!("gagal membaca body {url}: {e}"))?;
         Ok(Resp {
             status,
@@ -491,6 +635,7 @@ impl Client {
             cached: false,
             block: None,
             cooldown_left_secs: None,
+            retry_after_secs,
         })
     }
 }
@@ -529,6 +674,18 @@ mod tls_tests {
         let bundle = b"junk\n-----BEGIN CERTIFICATE-----\nAAA\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\nBBB\n-----END CERTIFICATE-----\n";
         assert_eq!(split_pem_certs(bundle).len(), 2);
         assert_eq!(split_pem_certs(b"no certs").len(), 0);
+    }
+    #[test]
+    fn cookie_and_proxy_helpers() {
+        use super::{parse_cookie_header, parse_retry_after, redact_proxy};
+        assert_eq!(parse_cookie_header("NID=abc; AEC=xyz").as_deref(), Some("NID=abc; AEC=xyz"));
+        let j = parse_cookie_header(r#"{"NID":"abc","AEC":"xyz"}"#).unwrap();
+        assert!(j.contains("NID=abc") && j.contains("AEC=xyz"));
+        assert!(parse_cookie_header("").is_none());
+        assert!(parse_cookie_header("tanpa-sama-dengan").is_none());
+        assert_eq!(redact_proxy("http://user:secret@proxy.example:8080"), "http://proxy.example:8080");
+        assert_eq!(parse_retry_after(Some("17")), Some(17.0));
+        assert_eq!(parse_retry_after(Some("besok")), None);
     }
     #[test]
     fn refused_stream_detection() {
